@@ -179,6 +179,45 @@ describe('tool-pairing boundaries', () => {
     expect(before(free, 'user/message')).toBe(true)
     expect(after(free, 'user/message')).toBe(true)
   })
+
+  it('prices a replacement stub by its shadowed result so the call stays closed', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('stubbed-result') })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 1,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'read', arguments: '{}' }],
+        source: {
+          kind: 'model',
+          ...{ provider: 'mock', model: 'mock' },
+        },
+      }),
+    }, SURFACE)
+    const result = session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: brandString<ToolCallId>('c1'),
+        content: [{ type: 'text', text: 'file body' }],
+        isError: false,
+      }),
+    }, SURFACE)
+    expect(toolPairingBalancedAfter(session, result.seq)).toBe(true)
+
+    // A compression stub shadows the result with a user/message citing the
+    // shadowed node; the stub must keep closing the call that opened it.
+    const stub = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '[superseded-read folded]' }],
+      source: { kind: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: result.seq, endSeq: result.seq },
+      sourceEventSeqs: [result.seq],
+    })
+    expect(toolPairingBalancedBefore(session, stub.seq)).toBe(false)
+    expect(toolPairingBalancedAfter(session, stub.seq)).toBe(true)
+  })
 })
 
 describe('tool-pairing surface identity', () => {

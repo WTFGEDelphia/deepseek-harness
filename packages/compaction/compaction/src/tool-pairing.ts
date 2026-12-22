@@ -25,8 +25,21 @@ interface BalanceCache {
 
 const balanceCacheBySession = new WeakMap<Session, BalanceCache>()
 
-/** Return how one surface event changes the in-progress tool-call count. */
-function eventDelta(event: SessionEvent): number {
+/**
+ * Return how one surface event changes the in-progress tool-call count. A
+ * surface replacement stands in for the range it shadowed, so its balance
+ * effect is the net count of the source events it cites: a pruned or stubbed
+ * tool/result keeps closing the tool-call that opened it instead of orphaning
+ * it, which would otherwise leave every later cut unbalanced.
+ */
+function eventDelta(event: SessionEvent, session: Session): number {
+  if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') {
+    return (event.sourceEventSeqs ?? []).reduce((sum, seq) => {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const source = session.eventAt(seq)
+      return source === undefined ? sum : sum + eventDelta(source, session)
+    }, 0)
+  }
   switch (event.type) {
     case 'assistant/message':
       return event.data.message.content.filter(block => block.type === 'tool-call').length
@@ -55,7 +68,7 @@ function extendCache(
     if (event === undefined || event.seq !== seq) {
       throw new Error(`tool-pairing balance: surface seq ${seq} has no matching session event (corrupt surface)`)
     }
-    inProgressToolCalls += eventDelta(event)
+    inProgressToolCalls += eventDelta(event, session)
     if (inProgressToolCalls < 0) {
       throw new Error(`tool-pairing balance: tool/result at surface seq ${seq} has no matching tool-call (corrupt surface)`)
     }
