@@ -12,7 +12,7 @@ therefore to the pm2 log files) as they happen.
   and WARN visible, which is the recommended production setting.
 - `colors` — `false` writes plain text, safe for log files.
 
-## Provenance
+## Source
 
 The exporter package is the vendored `@cordisjs/plugin-logger-console`
 (rescoped `@deepseek-ai/cordis-plugin-logger-console`) under `vendor/`, pinned

@@ -10,6 +10,7 @@ import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compac
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
@@ -29,6 +30,7 @@ import {
   assertNoActiveCompaction,
   compactSurfaceRegion,
   selectCompactableRange,
+  SpanShrinkError,
 } from './region.ts'
 import { summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult, SummaryRoute } from './summarizer.ts'
@@ -111,6 +113,7 @@ const summarizationModelSchema = z.string()
 const maxTokensSchema = z.number().step(1).min(1)
 const compactionRetriesSchema = z.number().step(1).min(0)
 const maxOverflowRetriesSchema = z.number().step(1).min(0)
+const minShadowedSpanTokensSchema = z.number().step(1).min(0)
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   provider: z.string().required(),
@@ -124,7 +127,22 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  minShadowedSpanTokens: minShadowedSpanTokensSchema,
 })
+
+/** Route-priced token total of one selected span, matching the shrink comparison's price. */
+function pricedSpanTokens(
+  measurement: TokenMeasurement,
+  range: { readonly start: SessionSeq; readonly end: SessionSeq },
+): number {
+  let total = 0
+  for (const node of measurement.nodes) {
+    if (node.seq < range.start) continue
+    if (node.seq > range.end) break
+    total += node.tokens
+  }
+  return total
+}
 
 /**
  * Dependency-light compaction backend using `ctx.tokenMeter` for pressure,
@@ -147,6 +165,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
+    minShadowedSpanTokens: minShadowedSpanTokensSchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
   })
@@ -155,6 +174,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   readonly config: ResolvedConfig
 
   private readonly warnedPressureConfigTargets = new Set<string>()
+  private readonly warnedSpanSkips = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
   /** Registered at construction; `summarize()` awaits it, so no read precedes readiness. */
@@ -258,7 +278,6 @@ export class BasicCompactionEngine extends CompactionEngine {
         // A model-free prune can land before later summary work fails. That
         // durable reduction is sufficient retry proof; do not discard it just
         // because the optional second phase threw. Cancellation still wins.
-        // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while recovery is awaited.
         if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
           ctx.logger.warn(
             `context-overflow compaction failed after durable surface progress: ${message}; `
@@ -268,14 +287,12 @@ export class BasicCompactionEngine extends CompactionEngine {
           return { kind: 'retry' }
         }
         ctx.logger.warn(
-          // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while recovery is awaited.
           `context-overflow compaction failed: ${message}; ${signal.aborted
             ? 'cancellation prevents retry'
             : 'preserving the original request error'}`,
         )
         return next()
       }
-      // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while compaction is awaited.
       if (signal.aborted
         || agent.session.surface.replaceGeneration <= generation) return next()
       if (result !== null) logResult(result, 'context overflow recovery')
@@ -389,7 +406,20 @@ export class BasicCompactionEngine extends CompactionEngine {
 
     let result: CompactionResult | null = null
     for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
-      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+      let retainTokens = spec.retainTokens
+      let range = selectCompactableRange(agent.session, measurement, retainTokens)
+      let spanTokens = range === null ? 0 : pricedSpanTokens(measurement, range)
+      if (range !== null && spanTokens < spec.minShadowedSpanTokens) {
+        // Scale coherence: the threshold prices the whole request envelope
+        // while selection prices only the surface. Once repeated compaction
+        // pushes the surface near the retained floor, the selected span can
+        // be too small for any framed summary to beat. Yield the floor
+        // toward half the priced surface so the shrink comparison has a span
+        // large enough to price before declaring the span degenerate.
+        retainTokens = Math.min(spec.retainTokens, Math.floor(measurement.surfaceTokens / 2))
+        range = selectCompactableRange(agent.session, measurement, retainTokens)
+        spanTokens = range === null ? 0 : pricedSpanTokens(measurement, range)
+      }
       if (range === null) {
         if (result === null && !requireBelowThreshold) return null
         throw new Error(
@@ -397,7 +427,29 @@ export class BasicCompactionEngine extends CompactionEngine {
           + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
         )
       }
-      result = await this.compactRegion(range.start, range.end, agent, signal)
+      if (spanTokens < spec.minShadowedSpanTokens) {
+        this.warnSpanSkip(
+          targetKey,
+          'priced span below the minimum shadowed span',
+          `the shadowed span prices at ${spanTokens} tokens (surface ${measurement.surfaceTokens}, `
+          + `retain ${retainTokens} of floor ${spec.retainTokens}) even after yielding the `
+          + 'retained floor, below minShadowedSpanTokens '
+          + `${spec.minShadowedSpanTokens}`,
+        )
+        return result
+      }
+      let committed: CompactionResult
+      try {
+        committed = await this.compactRegion(range.start, range.end, agent, signal)
+      } catch (error: unknown) {
+        // Model-switch pricing (requireBelowThreshold) reports the failure so
+        // the switch rejects; between-step pressure skips the doomed span and
+        // continues the turn instead of retrying a summary that cannot win.
+        if (!(error instanceof SpanShrinkError) || requireBelowThreshold) throw error
+        this.warnSpanSkip(targetKey, 'checkpoint did not shrink the span', error.message)
+        return result
+      }
+      result = committed
       measurement = meter.measure(agent.session, header)
       if (measurement.totalTokens < spec.thresholdTokens) return result
     }
@@ -405,6 +457,19 @@ export class BasicCompactionEngine extends CompactionEngine {
     throw new Error(
       `compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts `
       + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
+    )
+  }
+
+  /** Report one degenerate span shape per routed target instead of every turn. */
+  private warnSpanSkip(targetKey: string, shape: string, detail: string): void {
+    const key = `${targetKey}: ${shape}`
+    if (this.warnedSpanSkips.has(key)) return
+    this.warnedSpanSkips.add(key)
+    this.ctx.logger.warn(
+      `compaction for ${targetKey} skips a degenerate shadowed span (${shape}): ${detail}. `
+      + 'The surface is already compacted near the retained floor, so no span can beat a '
+      + 'framed summary; lower retainTokens or retainRatio, or raise minShadowedSpanTokens, '
+      + 'to change what counts as worth summarizing',
     )
   }
 

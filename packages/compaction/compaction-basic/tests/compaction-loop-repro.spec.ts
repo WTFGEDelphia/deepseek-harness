@@ -159,6 +159,9 @@ async function harness(toolSteps: number): Promise<{ ctx: Context; compact: Repr
     retainTokens: 50,
     maxTokens: 8192,
     compactionRetries: 1,
+    // The repro window is small enough that spans price below the 2048-token
+    // default; these cases drive the loop, not the minimum-span pre-check.
+    minShadowedSpanTokens: 0,
   })
   return { ctx, compact }
 }
@@ -663,7 +666,9 @@ describe('model-switch pressure before the step opens', () => {
       await ctx.plugin(AgentLoop, {})
       await ctx.plugin(TokenMeter)
       ctx.llm.registerAdapter(['mock', 'small'], adapter)
-      void new StoppableEngine(ctx, { auto: true, headroomTokens: 0, maxTokens: 32, thresholdRatio: 0.5, retainTokens: 0 })
+      void new StoppableEngine(ctx, {
+        auto: true, headroomTokens: 0, maxTokens: 32, thresholdRatio: 0.5, retainTokens: 0, minShadowedSpanTokens: 0,
+      })
       const agent = await ctx.agentLoop.create(brandString<SessionId>('switch-stop'), { provider: 'mock', model: 'mock' })
       agent.followup(createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user' } }))
       await agent.whenIdle()

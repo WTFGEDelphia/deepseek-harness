@@ -77,6 +77,22 @@ interface CompactionEntryState {
  */
 class SurfaceChangedError extends Error {}
 
+/** One selected span whose framed summary cannot beat the shadowed content's route price. */
+export class SpanShrinkError extends Error {
+  /**
+   * @param shadowedRouteTokenCount - route price of the selected shadowed span.
+   * @param framedSummaryTokenCount - route price of the framed summary checkpoint.
+   * @param message - comparison detail for the actionable report.
+   */
+  constructor(
+    readonly shadowedRouteTokenCount: number,
+    readonly framedSummaryTokenCount: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
 /** Whether the summary may still replace the span it was built from. */
 type StabilityCheck = (
   dependencies: RegionDependencies,
@@ -100,7 +116,7 @@ interface TransactionFailure {
 function systemHead(session: Session, headSeq: SessionSeq): SessionEvent<'system/message'> | undefined {
   // Surface nodes are current log seqs, so the event exists.
   // Existing Session history read; migration deferred.
-  // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+  // oxlint-disable-next-line typescript/no-non-null-assertion
   const head = session.eventAt(headSeq)!
   return head.type === 'system/message' ? head : undefined
 }
@@ -422,7 +438,9 @@ async function summarizeCompaction(
   // question — does the replacement lower the next request's pressure.
   const framedSummaryTokenCount = dependencies.meter.estimateMessage(checkpointMessage)
   if (framedSummaryTokenCount >= prepared.shadowedRouteTokenCount) {
-    throw new Error(
+    throw new SpanShrinkError(
+      prepared.shadowedRouteTokenCount,
+      framedSummaryTokenCount,
       `summary is not smaller than the shadowed content (${framedSummaryTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`,
     )
   }
@@ -559,7 +577,7 @@ function buildSummarizationInput(
   const regionMessages = shadowedSeqs
     // shadowedSeqs are current surface seqs, so each is a valid log index.
     // Existing Session history read; migration deferred.
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    // oxlint-disable-next-line typescript/no-non-null-assertion
     .map(seq => session.deriveEventMessage(session.eventAt(seq)!))
     .filter((message): message is Message => message !== null)
   return {
@@ -577,7 +595,7 @@ function inspectCompactionEntryState(session: Session): CompactionEntryState {
   let latestEndSeedSeq: SessionSeq | undefined
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
     // Existing Session history read; migration deferred.
-    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    // oxlint-disable-next-line typescript/no-non-null-assertion
     const event = session.eventAt(SessionSeq(seq))!
     if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
       latestEndSeedSeq = event.seq

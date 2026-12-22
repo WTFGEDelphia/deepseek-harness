@@ -32,6 +32,9 @@ export interface CompactionPolicyConfig {
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /** Minimum route-priced shadowed span a checkpoint must be worth summarizing; spans priced below it
+   * skip compaction instead of retrying a doomed summary. Non-negative integer; defaults to `2048`. */
+  minShadowedSpanTokens?: number
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -64,6 +67,7 @@ interface ResolvedPolicyFields {
   readonly maxTokens: number
   readonly compactionRetries: number
   readonly maxOverflowRetries: number
+  readonly minShadowedSpanTokens: number
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */

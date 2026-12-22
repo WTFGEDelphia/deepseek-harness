@@ -266,6 +266,11 @@ async function oversizedToolResult(ctx: Context, chars = 3_000, withCompactableP
 }
 
 class TestCompactionEngine extends BasicCompactionEngine {
+  /** Fixture windows price spans below the 2048-token default; tests opt into the minimum-span pre-check explicitly. */
+  constructor(ctx: Context, config: BasicCompactionConfig = {}) {
+    super(ctx, { minShadowedSpanTokens: 0, ...config })
+  }
+
   summary: ContentBlock[] = [{ type: 'text', text: 'small checkpoint' }]
   rawOutput: ContentBlock[] | undefined
   usage: TokenUsage | undefined
@@ -339,6 +344,7 @@ describe('compact configuration and defaults', () => {
       maxTokens: 65_536,
       compactionRetries: 1,
       maxOverflowRetries: 1,
+      minShadowedSpanTokens: 2_048,
       modelPolicies: [],
       auto: true,
     })
@@ -627,6 +633,9 @@ describe('pressure measurement and retention', () => {
     auto: false,
     thresholdRatio: 0.5,
     retainTokens: 180,
+    // Fixture spans price below the 2048-token default; these tests exercise
+    // the shrink comparison, not the minimum-span pre-check.
+    minShadowedSpanTokens: 0,
   }
 
   it('skips when no durable routed model exists instead of using AgentOptions fallback', async () => {
@@ -950,6 +959,71 @@ describe('pressure measurement and retention', () => {
 
     await expect(compactIfNeeded(compact, await conversation(fixtureCtx, 4)))
       .rejects.toThrow(/still above threshold after 1 compaction attempts/)
+  })
+
+  it('skips a degenerate span instead of retrying a doomed summary', async () => {
+    const ctx = createContext()
+    const compact = service({
+      auto: false,
+      thresholdRatio: 0.3,
+      retainTokens: 180,
+      minShadowedSpanTokens: 2_048,
+    }, ctx)
+    const warnings: string[] = []
+    ctx.logger.warn = ((message: string) => void warnings.push(message)) as typeof ctx.logger.warn
+
+    await expect(compactIfNeeded(compact, await conversation(ctx, 4))).resolves.toBeNull()
+    await expect(compactIfNeeded(compact, await conversation(ctx, 4))).resolves.toBeNull()
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('minShadowedSpanTokens')
+  })
+
+  it('yields the retained floor when the envelope exceeds the input budget', async () => {
+    const ctx = createContext(20_000)
+    const compact = service({
+      auto: false,
+      thresholdRatio: 0.8,
+      retainTokens: 7_500,
+      minShadowedSpanTokens: 2_048,
+    }, ctx)
+    const session = await conversation(ctx, 4, 'fixture '.repeat(1_000))
+    session.append('request/header', {
+      header: {
+        config: { provider: MODEL, model: MODEL },
+        tools: [{ name: 'bulk', description: 'x'.repeat(100_000), parameters: { type: 'object' } }],
+      },
+      reason: 'resume',
+    })
+    const before = ctx.tokenMeter.measure(session).surfaceTokens
+
+    const result = await compactIfNeeded(compact, session)
+
+    expect(result).not.toBeNull()
+    expect(Object.keys(checkpointRowsOf(ctx, session)).length).toBeGreaterThan(0)
+    expect(ctx.tokenMeter.measure(session).surfaceTokens).toBeLessThan(before)
+  })
+
+  it('skips when the checkpoint cannot shrink the span', async () => {
+    const ctx = createContext()
+    const compact = service({
+      auto: false,
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+      minShadowedSpanTokens: 0,
+    }, ctx)
+    compact.summary = Array.from({ length: 200 }, (_, index) => ({
+      type: 'text',
+      text: `verbose summary block ${index} ${'x'.repeat(80)}`,
+    }))
+    const warnings: string[] = []
+    ctx.logger.warn = ((message: string) => void warnings.push(message)) as typeof ctx.logger.warn
+
+    await expect(compactIfNeeded(compact, await conversation(ctx, 4))).resolves.toBeNull()
+    await expect(compactIfNeeded(compact, await conversation(ctx, 4))).resolves.toBeNull()
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('did not shrink')
   })
 
   it('rounds a retention cut head-ward to preserve tool-call/result pairing', async () => {
@@ -1934,7 +2008,10 @@ describe('model-switch pressure', () => {
     ctx.llm.registerAdapter(['small'], new ContextAdapter(1_000))
     ctx.llm.registerAdapter([MODEL], adapter)
     const compact = new BasicCompactionEngine(ctx, {
-      headroomTokens: 0, maxTokens: 32, thresholdRatio: 0.5, retainTokens: 100, ...config,
+      // Fixture windows price spans below the 2048-token default; switch tests
+      // exercise routing and retry flows, not the minimum-span pre-check.
+      headroomTokens: 0, maxTokens: 32, thresholdRatio: 0.5, retainTokens: 100,
+      minShadowedSpanTokens: 0, ...config,
     })
     return { ctx, adapter, compact }
   }

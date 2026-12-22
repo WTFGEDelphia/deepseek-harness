@@ -22,6 +22,9 @@ const DEFAULT_THRESHOLD_RATIO = 0.8
 /** Default verbatim-tail fraction for every routed model. */
 const DEFAULT_RETAIN_RATIO = 0.16
 
+/** Default minimum route-priced shadowed span a framed summary must beat. */
+const DEFAULT_MIN_SHADOWED_SPAN_TOKENS = 2_048
+
 /** Fields shared by top-level defaults and exact-target overrides. */
 const POLICY_CONFIG_KEYS = [
   'thresholdRatio',
@@ -33,6 +36,7 @@ const POLICY_CONFIG_KEYS = [
   'maxTokens',
   'compactionRetries',
   'maxOverflowRetries',
+  'minShadowedSpanTokens',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -104,6 +108,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     maxTokens,
     compactionRetries: config.compactionRetries ?? 1,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
+    minShadowedSpanTokens: config.minShadowedSpanTokens ?? DEFAULT_MIN_SHADOWED_SPAN_TOKENS,
     modelPolicies,
     auto: config.auto ?? true,
   })
@@ -135,6 +140,7 @@ export function resolveTargetPolicy(
     maxTokens: override?.maxTokens ?? config.maxTokens,
     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
+    minShadowedSpanTokens: override?.minShadowedSpanTokens ?? config.minShadowedSpanTokens,
   })
 }
 
@@ -211,6 +217,7 @@ export function resolveCompactSpec(
     maxTokens: policy.maxTokens,
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
+    minShadowedSpanTokens: policy.minShadowedSpanTokens,
   })
 }
 
@@ -283,6 +290,7 @@ function validatePolicy(
   const maxTokens = config.maxTokens
   const compactionRetries = config.compactionRetries
   const maxOverflowRetries = config.maxOverflowRetries
+  const minShadowedSpanTokens = config.minShadowedSpanTokens
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (headroomTokens !== undefined) assertNonNegativeInteger(`${name}.headroomTokens`, headroomTokens)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
@@ -296,6 +304,9 @@ function validatePolicy(
   }
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
+  }
+  if (minShadowedSpanTokens !== undefined) {
+    assertNonNegativeInteger(`${name}.minShadowedSpanTokens`, minShadowedSpanTokens)
   }
 
   validateSummarizationPair(config, name)
