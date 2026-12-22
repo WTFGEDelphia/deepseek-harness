@@ -394,7 +394,12 @@ export class BasicCompactionEngine extends CompactionEngine {
         + 'or configure a larger adapter model contextWindow, to restore capacity-derived budgets',
       )
     }
-    if (measurement.totalTokens < spec.thresholdTokens) return null
+    if (measurement.totalTokens < spec.thresholdTokens) {
+      if (!requireBelowThreshold) {
+        this.warnBelowThreshold(targetKey, measurement, spec.thresholdTokens, spec.retainTokens)
+      }
+      return null
+    }
 
     // Once pressure qualifies, land the model-free pass before choosing a
     // summary range, then remeasure through the singleton replay fold.
@@ -402,7 +407,12 @@ export class BasicCompactionEngine extends CompactionEngine {
       prune.pruneSession(agent.session)
       measurement = meter.measure(agent.session, header)
     }
-    if (measurement.totalTokens < spec.thresholdTokens) return null
+    if (measurement.totalTokens < spec.thresholdTokens) {
+      if (!requireBelowThreshold) {
+        this.warnBelowThreshold(targetKey, measurement, spec.thresholdTokens, spec.retainTokens)
+      }
+      return null
+    }
 
     let result: CompactionResult | null = null
     for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
@@ -470,6 +480,25 @@ export class BasicCompactionEngine extends CompactionEngine {
       + 'The surface is already compacted near the retained floor, so no span can beat a '
       + 'framed summary; lower retainTokens or retainRatio, or raise minShadowedSpanTokens, '
       + 'to change what counts as worth summarizing',
+    )
+  }
+
+  /** Report one below-threshold shape per routed target instead of every turn. */
+  private warnBelowThreshold(
+    targetKey: string,
+    measurement: TokenMeasurement,
+    thresholdTokens: number,
+    retainTokens: number,
+  ): void {
+    const key = `${targetKey}: below threshold`
+    if (this.warnedSpanSkips.has(key)) return
+    this.warnedSpanSkips.add(key)
+    this.ctx.logger.warn(
+      `compaction for ${targetKey} stays idle below threshold: the envelope prices at `
+      + `${measurement.totalTokens} tokens (surface ${measurement.surfaceTokens}, baseline `
+      + `${measurement.totalTokens - measurement.surfaceTokens}) against threshold `
+      + `${thresholdTokens} and retain floor ${retainTokens}; when the routed request prices `
+      + 'larger than this measurement, metered pressure and routed pressure disagree',
     )
   }
 

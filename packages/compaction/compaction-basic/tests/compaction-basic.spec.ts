@@ -2388,6 +2388,7 @@ describe('automatic listener and loader composition', () => {
 
     expect(warnings).toEqual([
       expect.stringContaining(`compaction for ${MODEL}/${MODEL} degrades to window-ratio budgets`),
+      expect.stringContaining('stays idle below threshold'),
     ])
     expect(warnings[0]).toContain(`reserves ${maxTokens} completion tokens`)
     expect(session.snapshotEvents()).toEqual(before)
