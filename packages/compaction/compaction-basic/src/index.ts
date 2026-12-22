@@ -438,13 +438,22 @@ export class BasicCompactionEngine extends CompactionEngine {
         )
       }
       if (spanTokens < spec.minShadowedSpanTokens) {
+        let pricedCount = 0
+        let largestTokens = 0
+        let largestSeq = -1
+        for (const node of measurement.nodes) {
+          if (node.tokens > 0) pricedCount += 1
+          if (node.tokens > largestTokens) { largestTokens = node.tokens; largestSeq = node.seq }
+        }
         this.warnSpanSkip(
           targetKey,
           'priced span below the minimum shadowed span',
           `the shadowed span prices at ${spanTokens} tokens (surface ${measurement.surfaceTokens}, `
-          + `retain ${retainTokens} of floor ${spec.retainTokens}) even after yielding the `
-          + 'retained floor, below minShadowedSpanTokens '
-          + `${spec.minShadowedSpanTokens}`,
+          + `total ${measurement.totalTokens}, baseline ${measurement.baseline.tokens}, retain `
+          + `${retainTokens} of floor ${spec.retainTokens}) across ${measurement.nodes.length} surface `
+          + `nodes with ${pricedCount} priced; the retained tail holds `
+          + `${measurement.surfaceTokens - spanTokens} tokens, the largest node is ${largestTokens} `
+          + `tokens at seq ${largestSeq}, below minShadowedSpanTokens ${spec.minShadowedSpanTokens}`,
         )
         return result
       }
