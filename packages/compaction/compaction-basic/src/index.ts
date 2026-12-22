@@ -130,18 +130,21 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   minShadowedSpanTokens: minShadowedSpanTokensSchema,
 })
 
-/** Route-priced token total of one selected span, matching the shrink comparison's price. */
+/**
+ * Route-priced token total of one selected span, matching the shrink
+ * comparison's price. Replacements make visible seqs non-monotonic, so the
+ * span resolves to surface positions the way `validateSurfaceRegion` does,
+ * never a numeric seq window.
+ */
 function pricedSpanTokens(
   measurement: TokenMeasurement,
   range: { readonly start: SessionSeq; readonly end: SessionSeq },
 ): number {
-  let total = 0
-  for (const node of measurement.nodes) {
-    if (node.seq < range.start) continue
-    if (node.seq > range.end) break
-    total += node.tokens
-  }
-  return total
+  const nodes = measurement.nodes
+  const startIdx = nodes.findIndex(node => node.seq === range.start)
+  const endIdx = nodes.findIndex(node => node.seq === range.end)
+  if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return 0
+  return nodes.slice(startIdx, endIdx + 1).reduce((sum, node) => sum + node.tokens, 0)
 }
 
 /**

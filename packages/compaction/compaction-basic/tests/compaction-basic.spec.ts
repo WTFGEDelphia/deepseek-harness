@@ -997,9 +997,9 @@ describe('pressure measurement and retention', () => {
     })
     const before = ctx.tokenMeter.measure(session).surfaceTokens
 
-    const result = await compactIfNeeded(compact, session)
-
-    expect(result).not.toBeNull()
+    // The oversized tool keeps the envelope above the threshold even after the
+    // yielded compaction shrinks the surface, so the attempt loop reports it.
+    await expect(compactIfNeeded(compact, session)).rejects.toThrow(/still above threshold after/)
     expect(Object.keys(checkpointRowsOf(ctx, session)).length).toBeGreaterThan(0)
     expect(ctx.tokenMeter.measure(session).surfaceTokens).toBeLessThan(before)
   })
