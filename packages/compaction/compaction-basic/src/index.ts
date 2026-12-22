@@ -364,11 +364,19 @@ export class BasicCompactionEngine extends CompactionEngine {
         + 'configure contextWindow on that adapter model',
       )
     }
-    const spec = resolveCompactSpec(
-      policy,
-      info.context.contextWindow,
-      reservedCompletionTokens(header, info.defaultMaxTokens),
-    )
+    const reserved = reservedCompletionTokens(header, info.defaultMaxTokens)
+    const spec = resolveCompactSpec(policy, info.context.contextWindow, reserved)
+    if (spec.pressureDegraded && !this.warnedPressureConfigTargets.has(targetKey)) {
+      this.warnedPressureConfigTargets.add(targetKey)
+      this.ctx.logger.warn(
+        `compaction for ${targetKey} degrades to window-ratio budgets: the routed request `
+        + `reserves ${reserved} completion tokens plus ${policy.headroomTokens} headroom in its `
+        + `${info.context.contextWindow}-token window, leaving no capacity-derived pressure `
+        + `budget; threshold ${spec.thresholdTokens} and retention ${spec.retainTokens} come from `
+        + 'the window ratios alone. Reduce the request maxTokens or compaction headroomTokens, '
+        + 'or configure a larger adapter model contextWindow, to restore capacity-derived budgets',
+      )
+    }
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
     // Once pressure qualifies, land the model-free pass before choosing a

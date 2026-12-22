@@ -2,6 +2,8 @@ packages:
   - vendor/*
   - vendor/im/*
   - packages/*/*
+  # Local profile bundles authored in this workspace (linked into ~/.dsh profiles).
+  - bundles/*
   # The Landlock launcher is developed with its harness consumers but keeps
   # its native build and publication scripts under native/system.
   - native/system

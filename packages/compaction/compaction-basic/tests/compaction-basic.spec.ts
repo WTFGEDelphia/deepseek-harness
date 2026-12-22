@@ -448,25 +448,32 @@ describe('compact configuration and defaults', () => {
   })
 
   it.each([
-    [1_048_576, 256_000, 727_040, 126_812],
-    [1_000_000, 0, 800_000, 160_000],
-    [1_000_000, 100_000, 800_000, 144_000],
-    [1_000_000, 134_464, 800_000, 138_485],
-    [1_000_000, 256_000, 678_464, 119_040],
-  ])('reserves 64K headroom in window %i with output cap %i', (window, output, threshold, retained) => {
+    [1_048_576, 256_000, 727_040, 126_812, false],
+    [1_000_000, 0, 800_000, 160_000, false],
+    [1_000_000, 100_000, 800_000, 144_000, false],
+    [1_000_000, 134_464, 800_000, 138_485, false],
+    [1_000_000, 256_000, 678_464, 119_040, false],
+    // A reservation at the window exhausts the capacity cap; the spec falls
+    // back to window ratios: floor(262_144 × 0.8) and floor(262_144 × 0.16).
+    [262_144, 262_136, 209_715, 41_943, true],
+  ])('reserves 64K headroom in window %i with output cap %i', (window, output, threshold, retained, degraded) => {
     const policy = resolveTargetPolicy(resolveConfig({}), { provider: MODEL, model: MODEL })
 
     expect(resolveCompactSpec(policy, window, output)).toMatchObject({
       contextWindow: window,
       thresholdTokens: threshold,
       retainTokens: retained,
+      pressureDegraded: degraded,
     })
   })
 
-  it.each([500, 501])('rejects headroom %i that exhausts the remaining capacity', (headroomTokens) => {
+  it.each([500, 501])('degrades to window ratios when headroom %i exhausts the remaining capacity', (headroomTokens) => {
     const policy = resolveTargetPolicy(resolveConfig({ headroomTokens }), { provider: MODEL, model: MODEL })
-    expect(() => resolveCompactSpec(policy, 1_000, 500))
-      .toThrow(/headroom tokens.*leaving no pressure budget/)
+    expect(resolveCompactSpec(policy, 1_000, 500)).toMatchObject({
+      thresholdTokens: 800,
+      retainTokens: 160,
+      pressureDegraded: true,
+    })
   })
 
   it('rejects ratio retention that reaches the headroom-limited threshold', () => {
@@ -475,17 +482,36 @@ describe('compact configuration and defaults', () => {
       .toThrow(/retainTokens \(80\) must be less than threshold tokens 80/)
   })
 
-  it('rejects a reserve that leaves no message budget or is not a count', () => {
+  it.each([1_000, 1_500])('degrades to window ratios when the reserve is %i of a 1,000-token window', (reserve) => {
     const policy = resolveTargetPolicy(resolveConfig({}), { provider: MODEL, model: MODEL })
 
-    expect(() => resolveCompactSpec(policy, 1_000, 1_000))
-      .toThrow(/reserves 1000 completion tokens.*leaving no message budget/)
-    expect(() => resolveCompactSpec(policy, 1_000, 1_500))
-      .toThrow(/leaving no message budget/)
+    expect(resolveCompactSpec(policy, 1_000, reserve)).toMatchObject({
+      thresholdTokens: 800,
+      retainTokens: 160,
+      pressureDegraded: true,
+    })
+  })
+
+  it('rejects a reserve that is not a non-negative integer count', () => {
+    const policy = resolveTargetPolicy(resolveConfig({}), { provider: MODEL, model: MODEL })
+
     expect(() => resolveCompactSpec(policy, 1_000, -1))
       .toThrow(/reservedCompletionTokens \(-1\) must be a non-negative integer/)
     expect(() => resolveCompactSpec(policy, 1_000, 1.5))
       .toThrow(/reservedCompletionTokens \(1.5\) must be a non-negative integer/)
+  })
+
+  it('keeps an explicit retention budget under a degraded cap and still checks it against the ratio threshold', () => {
+    const retained = resolveTargetPolicy(resolveConfig({ retainTokens: 300 }), { provider: MODEL, model: MODEL })
+    expect(resolveCompactSpec(retained, 1_000, 1_000)).toMatchObject({
+      thresholdTokens: 800,
+      retainTokens: 300,
+      pressureDegraded: true,
+    })
+
+    const overRetained = resolveTargetPolicy(resolveConfig({ retainTokens: 800 }), { provider: MODEL, model: MODEL })
+    expect(() => resolveCompactSpec(overRetained, 1_000, 1_000))
+      .toThrow(/retainTokens \(800\) must be less than threshold tokens 800/)
   })
 
   it('inherits, clears, and replaces the summarization target as a pair', () => {
@@ -781,6 +807,31 @@ describe('pressure measurement and retention', () => {
     expect(result?.shadowedSeqs[0]).toBe(head)
     expect(result?.shadowedSeqs.length).toBeGreaterThan(2)
     expect(session.surface.nodes.length).toBeLessThan(8)
+  })
+
+  it('compacts with window-ratio budgets when the output reserve degrades the pressure cap', async () => {
+    const ctx = createContext(1_000)
+    vi.spyOn(ctx.llm, 'resolveModelInfo').mockResolvedValue({
+      provider: MODEL,
+      id: MODEL,
+      name: MODEL,
+      context: { contextWindow: 1_000 },
+      defaultMaxTokens: 1_000,
+    })
+    const compact = new TestCompactionEngine(ctx, {
+      auto: false,
+      thresholdRatio: 0.5,
+      retainRatio: 0.16,
+    })
+    const session = await conversation(ctx, 4)
+
+    // Reserved output equals the window: the degraded spec triggers at
+    // floor(1_000 × 0.5) = 500 and retains floor(1_000 × 0.16) = 160.
+    const result = await compactIfNeeded(compact, session)
+
+    expect(result).not.toBeNull()
+    expect(compact.calls).toHaveLength(1)
+    expect(session.snapshotEvents().some(event => event.type === 'compaction/summary')).toBe(true)
   })
 
   it('starts the range after a system head and keeps that node at surface position 0', async () => {
@@ -1930,20 +1981,24 @@ describe('model-switch pressure', () => {
     expect(adapter.lastOptions).toBeUndefined()
   })
 
-  it.each([false, true])('requires a valid small-window policy even for short history (override: %s)', async (override) => {
+  it.each([false, true])('admits a small-window switch for short history, degrading without a policy override (override: %s)', async (override) => {
     const { ctx, adapter } = harness({
       headroomTokens: 65_536, maxTokens: 65_536,
       modelPolicies: override ? [{ provider: '64k', model: '64k', headroomTokens: 4_096, maxTokens: 4_096 }] : [],
     })
     ctx.llm.registerAdapter(['64k'], new ContextAdapter(65_536))
+    const warnings: string[] = []
+    ctx.logger.warn = ((message: string) => void warnings.push(message)) as typeof ctx.logger.warn
     const session = await conversation(fixtureCtx, 1, 'short')
     const previous = session.requestHeader()
     const selected = { provider: '64k', model: '64k', maxTokens: 4_096 }
-    const switching = request(ctx, session, selected)
-    if (override) await expect(switching).resolves.toEqual(selected)
-    else await expect(switching).rejects.toMatchObject({ code: 'MODEL_SWITCH_COMPACTION_FAILED' })
+
+    await expect(request(ctx, session, selected)).resolves.toEqual(selected)
+
     expect(session.requestHeader()).toEqual(previous)
     expect(adapter.lastOptions).toBeUndefined()
+    if (override) expect(warnings).toEqual([])
+    else expect(warnings).toEqual([expect.stringContaining('degrades to window-ratio budgets')])
   })
 
   it('repeatedly summarizes on the previous route until destination pressure is below threshold', async () => {
@@ -2236,7 +2291,7 @@ describe('automatic listener and loader composition', () => {
     ])
   })
 
-  it.each([1_000, 1_500])('warns once and continues when the output reserve is %i for a 1,000-token window', async (maxTokens) => {
+  it.each([1_000, 1_500])('warns once and continues with window-ratio budgets when the output reserve is %i for a 1,000-token window', async (maxTokens) => {
     const ctx = createContext(1_000)
     const warnings: string[] = []
     ctx.logger.warn = ((message: string) => void warnings.push(message)) as typeof ctx.logger.warn
@@ -2255,9 +2310,9 @@ describe('automatic listener and loader composition', () => {
     await expect(preStep(ctx, agent(session, MODEL))).resolves.toEqual({ kind: 'enter', messages: [] })
 
     expect(warnings).toEqual([
-      expect.stringContaining(`reserves ${maxTokens} completion tokens`),
+      expect.stringContaining(`compaction for ${MODEL}/${MODEL} degrades to window-ratio budgets`),
     ])
-    expect(warnings[0]).toContain('configure the adapter model\'s contextWindow above the effective request maxTokens')
+    expect(warnings[0]).toContain(`reserves ${maxTokens} completion tokens`)
     expect(session.snapshotEvents()).toEqual(before)
     expect(compact.calls).toHaveLength(0)
   })

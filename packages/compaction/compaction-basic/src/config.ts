@@ -145,6 +145,11 @@ export function resolveTargetPolicy(
  * after the routed output reservation plus compaction headroom. Retention scales
  * the message budget before headroom is deducted.
  *
+ * When the reservation and headroom exhaust the window, the capacity-derived
+ * cap degenerates: the spec reports `pressureDegraded` and derives threshold
+ * and retention from the window ratios alone, so compaction keeps running and
+ * the consumer reports the degradation instead of skipping every step.
+ *
  * @param policy - merged policy for the exact routed target.
  * @param contextWindow - positive adapter-owned capacity for that target.
  * @param reservedCompletionTokens - output tokens one routed request reserves.
@@ -169,32 +174,24 @@ export function resolveCompactSpec(
       + 'must be a non-negative integer',
     )
   }
-  const messageBudgetTokens = contextWindow - reservedCompletionTokens
-  if (messageBudgetTokens <= 0) {
-    throw new TargetPressureConfigError(
-      targetKey,
-      `compaction-basic: ${targetKey} reserves ${reservedCompletionTokens} completion tokens `
-      + `of its ${contextWindow}-token context window, leaving no message budget; configure `
-      + "the adapter model's contextWindow above the effective request maxTokens",
-    )
+  // A non-positive pressure budget means the reservation and headroom exhaust
+  // the window: no prompt room survives the reservation model. Degrade to the
+  // window ratios alone instead of failing every step; the capacity-derived
+  // cap still wins while it stays positive.
+  const pressureBudgetTokens = contextWindow - reservedCompletionTokens - policy.headroomTokens
+  const pressureDegraded = pressureBudgetTokens <= 0
+  const thresholdTokens = Math.floor(pressureDegraded
+    ? contextWindow * policy.thresholdRatio
+    : Math.min(contextWindow * policy.thresholdRatio, pressureBudgetTokens))
+  let retainTokens: number
+  if (policy.retainTokens !== undefined) {
+    retainTokens = policy.retainTokens
+  } else {
+    const retainBaseTokens = pressureDegraded
+      ? contextWindow
+      : contextWindow - reservedCompletionTokens
+    retainTokens = Math.floor(retainBaseTokens * policy.retainRatio)
   }
-  const pressureBudgetTokens = messageBudgetTokens - policy.headroomTokens
-  if (pressureBudgetTokens <= 0) {
-    throw new TargetPressureConfigError(
-      targetKey,
-      `compaction-basic: ${targetKey} reserves ${reservedCompletionTokens} completion tokens `
-      + `and ${policy.headroomTokens} headroom tokens of its ${contextWindow}-token context `
-      + 'window, leaving no pressure budget; reduce the effective request maxTokens or '
-      + 'compaction headroomTokens, or configure a larger adapter model contextWindow',
-    )
-  }
-  const thresholdTokens = Math.floor(Math.min(
-    contextWindow * policy.thresholdRatio,
-    pressureBudgetTokens,
-  ))
-  const retainTokens = policy.retainTokens === undefined
-    ? Math.floor(messageBudgetTokens * policy.retainRatio)
-    : policy.retainTokens
   if (retainTokens >= thresholdTokens) {
     throw new TargetPressureConfigError(
       targetKey,
@@ -208,6 +205,7 @@ export function resolveCompactSpec(
     thresholdRatio: policy.thresholdRatio,
     thresholdTokens,
     retainTokens,
+    pressureDegraded,
     summarizationProvider: policy.summarizationProvider,
     summarizationModel: policy.summarizationModel,
     maxTokens: policy.maxTokens,

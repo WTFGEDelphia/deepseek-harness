@@ -1446,6 +1446,18 @@ importers:
         specifier: 4.6.6
         version: 4.6.6
 
+  bundles/logger-console:
+    dependencies:
+      '@deepseek-ai/cordis-plugin-logger-console':
+        specifier: workspace:~
+        version: link:../../vendor/logger-console
+
+  bundles/output-cap-guard:
+    dependencies:
+      '@deepseek-ai/schemastery':
+        specifier: link:../../vendor/schemastery
+        version: link:../../vendor/schemastery
+
   native/system:
     devDependencies:
       '@deepseek-ai/node-addon-system':

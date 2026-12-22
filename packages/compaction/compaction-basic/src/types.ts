@@ -83,4 +83,11 @@ export type ResolvedCompactSpec = Omit<ResolvedTargetPolicy, 'retainRatio' | 're
   readonly contextWindow: number
   readonly thresholdTokens: number
   readonly retainTokens: number
+  /**
+   * `true` when the output reservation plus headroom exhausts the window, so
+   * the capacity-derived pressure cap degenerates: `thresholdTokens` and
+   * `retainTokens` then come from the window ratios alone. Consumers report
+   * the degradation once per routed target instead of skipping compaction.
+   */
+  readonly pressureDegraded: boolean
 }
